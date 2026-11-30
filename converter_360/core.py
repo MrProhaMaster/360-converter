@@ -21,6 +21,9 @@ from PIL import Image
 
 MAX_PIXELS = 80_000_000
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+PANORAMA_MODES = ("classic", "bicycle")
+# Fixed mounting profile; these are absolute v360 ypr angles, not an extra render transform.
+BICYCLE_ORIENTATION = (180.0, 40.0, -7.0)
 
 
 class ConversionError(Exception):
@@ -41,8 +44,11 @@ class Settings:
     height: int = 768
     quality: int = 95
     views: int = 1
+    panorama_mode: str = "classic"
 
     def validate(self):
+        if not isinstance(self.panorama_mode, str) or self.panorama_mode not in PANORAMA_MODES:
+            raise ConversionError("Режим панорамы: classic или bicycle.")
         for key, low, high in (("yaw", -180, 180), ("pitch", -90, 90),
                                ("roll", -180, 180), ("fov", 20, 140)):
             value = getattr(self, key)
@@ -59,6 +65,15 @@ class Settings:
         return self
 
 
+def settings_for_mode(mode: str, base: Settings | None = None) -> Settings:
+    """Apply a mounting profile once, preserving output settings and explicit angles thereafter."""
+    if not isinstance(mode, str) or mode not in PANORAMA_MODES:
+        raise ConversionError("Режим панорамы: classic или bicycle.")
+    options = (base or Settings()).validate()
+    yaw, pitch, roll = BICYCLE_ORIENTATION if mode == "bicycle" else (0.0, 0.0, 0.0)
+    return replace(options, panorama_mode=mode, yaw=yaw, pitch=pitch, roll=roll).validate()
+
+
 @dataclass(frozen=True)
 class SourceInfo:
     width: int
@@ -71,12 +86,12 @@ def inspect_source(path: Path) -> SourceInfo:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(path) as im:
-                if im.format != "JPEG":
-                    raise ConversionError("Поддерживаются готовые панорамы JPEG 2:1.")
+                if im.format not in ("JPEG", "PNG"):
+                    raise ConversionError("Поддерживаются готовые панорамы JPEG и PNG 2:1.")
                 if im.width != 2 * im.height or im.width * im.height > MAX_PIXELS:
                     raise ConversionError("Нужна полная эквиректангулярная панорама 2:1, не более 80 Мп.")
                 if im.mode != "RGB":
-                    raise ConversionError("Поддерживается RGB JPEG; сначала преобразуйте CMYK/серый JPEG в RGB.")
+                    raise ConversionError("Поддерживаются RGB JPEG/PNG; сначала преобразуйте изображение в RGB.")
                 if im.getexif().get(274, 1) != 1:
                     raise ConversionError("Сначала нормализуйте EXIF Orientation панорамы во внешнем редакторе.")
                 info = SourceInfo(im.width, im.height, im.info.get("icc_profile"))
@@ -85,7 +100,7 @@ def inspect_source(path: Path) -> SourceInfo:
     except ConversionError:
         raise
     except Exception as exc:
-        raise ConversionError(f"Не удалось прочитать JPEG: {exc}") from exc
+        raise ConversionError(f"Не удалось прочитать панораму: {exc}") from exc
 
 
 def bundled_ffmpeg() -> str | None:
@@ -251,7 +266,7 @@ def save_jpeg(image: Image.Image, destination: Path, quality: int, icc: bytes | 
 
 def save_preset(path: Path, settings: Settings):
     settings.validate()
-    payload = {"schema_version": 1, "settings": asdict(settings)}
+    payload = {"schema_version": 2, "settings": asdict(settings)}
     path = Path(path)
     fd, name = tempfile.mkstemp(prefix=".preset-", dir=path.parent)
     try:
@@ -267,8 +282,17 @@ def load_preset(path: Path) -> Settings:
         if Path(path).stat().st_size > 64_000:
             raise ValueError("Слишком большой файл пресета")
         data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
-        if data["schema_version"] != 1 or set(data) != {"schema_version", "settings"}:
+        version = data["schema_version"]
+        if type(version) is not int or version not in (1, 2) or set(data) != {"schema_version", "settings"}:
             raise ValueError("Неизвестная схема пресета")
+        if not isinstance(data["settings"], dict):
+            raise ValueError("Настройки должны быть объектом")
+        if version == 1 and "panorama_mode" in data["settings"]:
+            raise ValueError("Режим панорамы требует схему версии 2")
+        if version == 2 and set(data["settings"]) != set(Settings.__dataclass_fields__):
+            raise ValueError("Пресет версии 2 должен содержать режим и все параметры")
+        # Loading restores the saved angles verbatim; applying the mode here would
+        # discard manual corrections and could rotate an already calibrated view again.
         return Settings(**data["settings"]).validate()
     except (ValueError, TypeError, KeyError, OSError) as exc:
         raise ConversionError(f"Некорректный пресет: {exc}") from exc

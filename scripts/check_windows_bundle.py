@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -53,6 +54,8 @@ def check_export(command, env):
 
 
 def check(bundle: Path):
+    if bundle.is_file():
+        return check_onefile(bundle)
     executable = bundle / "360-конвертер.exe"
     ffmpeg = bundle / "bin" / "ffmpeg.exe"
     manifest = json.loads((bundle / "licenses" / "FFmpeg-provenance.json").read_text(encoding="utf-8"))
@@ -60,6 +63,34 @@ def check(bundle: Path):
         assert hashlib.file_digest(stream, "sha256").hexdigest() == manifest["sha256"]
     check_export([str(executable), "--cli"], isolated_environment())
     print("Portable EXE passed: 1/4/6 JPEG views, ICC, no EXIF, unchanged source, system-only PATH.")
+
+
+def check_onefile(executable: Path):
+    from PyInstaller.archive.readers import CArchiveReader
+
+    archive = CArchiveReader(str(executable))
+    entries = {name.replace("\\", "/"): name for name in archive.toc}
+    required = ("bin/ffmpeg.exe", "licenses/FFmpeg-provenance.json", "licenses/FFmpeg-GPLv3.txt",
+                "licenses/imageio-ffmpeg-BSD.txt", "PYTHON-LICENSE.txt", "THIRD_PARTY.md",
+                "presets/cube-six.json", "presets/horizontal-four.json", "presets/standard.json")
+    assert all(name in entries for name in required), "Missing embedded runtime or license data"
+    manifest = json.loads(archive.extract(entries["licenses/FFmpeg-provenance.json"]))
+    assert hashlib.sha256(archive.extract(entries["bin/ffmpeg.exe"])).hexdigest() == manifest["sha256"]
+    assert not any(name.lower().endswith((".jpg", ".jpeg", ".clixml")) for name in entries)
+    with tempfile.TemporaryDirectory(prefix="360-converter-single-exe-") as temp:
+        folder = Path(temp) / "только один exe"
+        folder.mkdir()
+        standalone = folder / executable.name
+        shutil.copyfile(executable, standalone)
+        unpack = Path(temp) / "runtime-temp"
+        unpack.mkdir()
+        env = isolated_environment()
+        env["TEMP"] = env["TMP"] = str(unpack)
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        check_export([str(standalone), "--cli"], env)
+        assert list(folder.iterdir()) == [standalone], "Unexpected companion files"
+        assert not list(unpack.glob("_MEI*")), "Temporary runtime was not cleaned up"
+    print("Single EXE passed: embedded FFmpeg checksum and licenses, 1/4/6 JPEG views, ICC, no EXIF, unchanged source, system-only PATH, no companion files, temporary runtime cleaned up.")
 
 
 if __name__ == "__main__":

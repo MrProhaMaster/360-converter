@@ -57,6 +57,7 @@ class RotationGizmo(tk.Canvas):
                          cursor="hand2")
         self.on_change = on_change
         self.matrix = np.eye(3)
+        self.home_matrix = np.eye(3)
         self.mode = "Своб."
         self.gesture = None
         self.bind("<Configure>", lambda e: self.redraw())
@@ -168,7 +169,7 @@ class RotationGizmo(tk.Canvas):
                       "X" if self.mode == "Своб." and key in ("up", "down") else None)
         elif key == "home":
             self.gesture = None
-            self.matrix = np.eye(3)
+            self.matrix = self.home_matrix.copy()
             self.redraw()
             self.on_change(self.matrix, False)
         elif key == "escape" and self.gesture is not None:

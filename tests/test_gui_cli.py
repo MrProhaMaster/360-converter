@@ -225,6 +225,7 @@ def test_quick_export_recovers_controls(gui_app, tmp_path, panorama, ffmpeg, mon
 
 def test_drag_updates_before_release_and_keeps_latest_frame(gui_app, panorama, monkeypatch):
     app = gui_app
+    app.apply_settings(Settings())  # Known starting orientation for drag-angle assertions.
     app.ffmpeg.set("missing-ffmpeg.exe")  # Interactive preview does not require a subprocess.
     app.add_paths([panorama[0]])
     wait_ui(app, lambda: app.preview_image is not None)
@@ -341,6 +342,7 @@ def test_gizmo_axes_presets_export_and_removed_fields(gui_app, panorama, tmp_pat
 def test_gizmo_mouse_keyboard_refinement_and_sync(gui_app, panorama):
     import numpy as np
     app = gui_app
+    app.apply_settings(Settings())  # Exercise classical zero-angle keyboard geometry.
     app.deiconify()
     app.update()
     app.withdraw()

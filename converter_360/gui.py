@@ -13,11 +13,12 @@ from PIL import Image, ImageTk
 
 from . import __version__
 from .core import (Settings, ConversionError, Cancelled, batch_export, check_ffmpeg,
-                   find_ffmpeg, load_preset, save_preset)
+                   find_ffmpeg, load_preset, save_preset, settings_for_mode)
 from .preview import PreviewRenderer, rotation
 from .gizmo import RotationGizmo, to_angles
 
 BG, PANEL, TEXT, MUTED, ACCENT = "#0f172a", "#192134", "#f1f5f9", "#b8c4d7", "#7c3aed"
+PANORAMA_MODES = {"Велосъёмка": "bicycle", "Обычная панорама": "classic"}
 
 
 class App(tk.Tk):
@@ -50,10 +51,13 @@ class App(tk.Tk):
         self.closing = False
         self.suspend = False
         self.last_report = None
-        self.vars = {key: tk.StringVar(value=str(value)) for key, value in asdict(Settings()).items()}
+        self.general_settings = settings_for_mode("bicycle")
+        self.vars = {key: tk.StringVar(value=str(value)) for key, value in asdict(self.general_settings).items()}
+        self.profile_choice = tk.StringVar(value="Велосъёмка")
+        self.profile_hint = tk.StringVar(value="Вперёд по велосипеду, горизонт ровно.\nПоправка для вашего крепления камеры.")
         self.ffmpeg = tk.StringVar()
         self.output = tk.StringVar()
-        self.status = tk.StringVar(value="Добавьте панорамы JPEG 2:1. Все фотографии остаются на компьютере.")
+        self.status = tk.StringVar(value="Добавьте панорамы JPEG/PNG 2:1. Выбран режим велосъёмки.")
         self.meta = tk.StringVar(value="Нет выбранной панорамы")
         self.face = tk.StringVar(value="Основной")
         self._style()
@@ -61,6 +65,7 @@ class App(tk.Tk):
         for variable in self.vars.values():
             variable.trace_add("write", self.schedule_preview)
         self.face.trace_add("write", self.schedule_preview)
+        self.schedule_preview()
         self.bind("<Control-o>", lambda e: self.add_files())
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.after(16, self.poll)
@@ -101,6 +106,12 @@ class App(tk.Tk):
         left = ttk.Frame(body, width=230)
         left.grid(row=0, column=0, sticky="ns", padx=(0, 16))
         ttk.Label(left, text="01  ПАНОРАМЫ", style="Muted.TLabel").pack(anchor="w", pady=(0, 10))
+        ttk.Label(left, text="Тип панорамы").pack(anchor="w")
+        self.mode_selector = ttk.Combobox(left, textvariable=self.profile_choice, state="readonly",
+                                         values=list(PANORAMA_MODES), width=25)
+        self.mode_selector.pack(fill="x", pady=(4, 4))
+        self.mode_selector.bind("<<ComboboxSelected>>", self.change_mode)
+        ttk.Label(left, textvariable=self.profile_hint, style="Muted.TLabel", wraplength=225).pack(anchor="w", pady=(0, 10))
         ttk.Button(left, text="Добавить фотографии…", command=self.add_files).pack(fill="x")
         ttk.Button(left, text="Добавить папку…", command=self.add_folder).pack(fill="x", pady=(6, 10))
         self.filelist = tk.Listbox(left, width=27, bg=PANEL, fg=TEXT, selectbackground=ACCENT,
@@ -169,7 +180,9 @@ class App(tk.Tk):
 
     def settings(self):
         try:
-            return Settings(**{k: (int(v.get()) if k in ("width", "height", "quality", "views") else float(v.get())) for k, v in self.vars.items()}).validate()
+            return Settings(**{k: (v.get() if k == "panorama_mode" else
+                                   int(v.get()) if k in ("width", "height", "quality", "views") else float(v.get()))
+                               for k, v in self.vars.items()}).validate()
         except ValueError as exc:
             raise ConversionError("Введите числовые значения; десятичный разделитель — точка.") from exc
 
@@ -177,8 +190,36 @@ class App(tk.Tk):
         self.suspend = True
         for key, value in asdict(settings).items():
             self.vars[key].set(str(value))
+        self.profile_choice.set(next(label for label, mode in PANORAMA_MODES.items() if mode == settings.panorama_mode))
+        self.refresh_profile_hint(settings)
         self.suspend = False
         self.schedule_preview()
+
+    def pending_pin(self, settings):
+        path = self.current_path()
+        return path in self.per_file and self.per_file[path] != settings
+
+    def refresh_profile_hint(self, settings):
+        text = ("Вперёд по велосипеду, горизонт ровно.\nПоправка для вашего крепления камеры."
+                if settings.panorama_mode == "bicycle" else
+                "Исходный центр панорамы.\nБез поправки на крепление камеры.")
+        if self.pending_pin(settings):
+            text += "\nИзменения не закреплены за фото."
+        self.profile_hint.set(text)
+
+    def change_mode(self, event=None):
+        try:
+            mode = PANORAMA_MODES[self.profile_choice.get()]
+            options = settings_for_mode(mode, self.settings())
+            self.general_settings = settings_for_mode(mode, self.general_settings)
+            self.suspend = True
+            self.face.set("Основной")
+            self.apply_settings(options)
+            self.status.set("Начальный ракурс режима применён ко всем незакреплённым фото."
+                            if self.current_path() not in self.per_file else
+                            "Ракурс режима показан. Нажмите «Закрепить за фото», чтобы заменить его сохранённые настройки.")
+        except ConversionError as exc:
+            messagebox.showerror("Тип панорамы", str(exc))
 
     def current_path(self):
         selection = self.filelist.curselection()
@@ -187,7 +228,7 @@ class App(tk.Tk):
     def add_paths(self, paths):
         for path in paths:
             p = Path(path).resolve()
-            if p not in self.paths and p.suffix.lower() in (".jpg", ".jpeg"):
+            if p.is_file() and p not in self.paths and p.suffix.lower() in (".jpg", ".jpeg", ".png"):
                 self.paths.append(p)
                 self.filelist.insert("end", p.name)
         if self.paths and not self.filelist.curselection():
@@ -195,7 +236,7 @@ class App(tk.Tk):
             self.select_file()
 
     def add_files(self):
-        self.add_paths(filedialog.askopenfilenames(filetypes=[("JPEG panoramas", "*.jpg *.jpeg *.JPG *.JPEG")]))
+        self.add_paths(filedialog.askopenfilenames(filetypes=[("Панорамы JPEG/PNG", "*.jpg *.jpeg *.png *.JPG *.JPEG *.PNG")]))
 
     def add_folder(self):
         folder = filedialog.askdirectory()
@@ -219,8 +260,13 @@ class App(tk.Tk):
         self.drag_origin = None
         self.gizmo.gesture = None
         path = self.current_path()
-        if path in self.per_file:
-            self.apply_settings(self.per_file[path])
+        target = self.per_file.get(path, self.general_settings)
+        try:
+            unchanged = self.settings() == target
+        except ConversionError:
+            unchanged = False
+        if not unchanged:
+            self.apply_settings(target)
         if self.preview_image:
             self.preview_image.close()
             self.preview_image = None
@@ -228,7 +274,7 @@ class App(tk.Tk):
         self.schedule_preview()
 
     def reset(self):
-        self.apply_settings(Settings())
+        self.apply_settings(settings_for_mode(self.vars["panorama_mode"].get()))
 
     def pin_settings(self):
         path = self.current_path()
@@ -236,6 +282,7 @@ class App(tk.Tk):
             return
         try:
             self.per_file[path] = self.settings()
+            self.refresh_profile_hint(self.per_file[path])
             index = self.paths.index(path)
             self.filelist.delete(index)
             self.filelist.insert(index, "* " + path.name)
@@ -271,8 +318,13 @@ class App(tk.Tk):
             return
         try:
             s = self.settings()
+            self.refresh_profile_hint(s)
+            if self.current_path() not in self.per_file:
+                self.general_settings = s
             yaw, pitch = self.preview_face(s)
             self.gizmo.matrix = rotation(s.yaw, s.pitch, s.roll).astype(float) @ rotation(yaw, pitch, 0)
+            home = settings_for_mode(s.panorama_mode)
+            self.gizmo.home_matrix = rotation(home.yaw, home.pitch, home.roll).astype(float) @ rotation(yaw, pitch, 0)
             if self.gizmo.gesture is None:
                 self.gizmo.redraw()
         except ConversionError:
@@ -369,7 +421,7 @@ class App(tk.Tk):
             for item in self.crosshair:
                 self.canvas.itemconfigure(item, state="hidden")
             self.canvas.coords(self.preview_placeholder, w / 2, h / 2)
-            self.canvas.itemconfigure(self.preview_placeholder, text="Добавьте панораму JPEG 2:1", state="normal")
+            self.canvas.itemconfigure(self.preview_placeholder, text="Добавьте панораму JPEG/PNG 2:1", state="normal")
 
     def drag_start(self, event):
         try:
@@ -413,7 +465,7 @@ class App(tk.Tk):
         if self.export_future and not self.export_future.done():
             return
         try:
-            settings = self.settings()
+            settings = self.general_settings if self.current_path() in self.per_file else self.settings()
             ffmpeg = find_ffmpeg(self.ffmpeg.get())
             if not self.paths or not self.output.get().strip():
                 raise ConversionError("Добавьте фотографии и выберите папку экспорта.")
@@ -463,7 +515,9 @@ class App(tk.Tk):
                             self.meta.set(event[4])
                             self.draw_preview()
                             if not self.dragging and (not self.export_future or self.export_future.done()):
-                                self.status.set("Предпросмотр готов. Выберите папку и запустите экспорт.")
+                                self.status.set("Предпросмотр изменён. Нажмите «Закрепить за фото», чтобы экспортировать этот ракурс."
+                                                if self.pending_pin(self.settings()) else
+                                                "Предпросмотр готов. Выберите папку и запустите экспорт.")
                         else:
                             event[3].close()
                     elif kind == "preview_error" and current and event[1] == self.generation:
